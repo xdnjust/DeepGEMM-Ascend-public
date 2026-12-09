@@ -1,5 +1,6 @@
 #pragma once
 
+#include <dlfcn.h>
 #include <type_traits>
 
 #include <pybind11/pybind11.h>
@@ -10,7 +11,9 @@
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_addmm.h>
+#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
 #include <aclnnop/aclnn_gemm_syrk.h>
+#endif
 
 #include <deep_jit/backend/ascend/driver.hpp>
 #include <deep_jit/utils/exception.hpp>
@@ -263,18 +266,31 @@ inline constexpr auto aclnn_bf16_gemm_nn = aclnn_bf16_gemm<false, true>;
 inline constexpr auto aclnn_bf16_gemm_tn = aclnn_bf16_gemm<true, true>;
 inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
 
-// D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
-static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
-    DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
-    DJ_HOST_ASSERT(d.dim() == a.dim());
-    DJ_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
-    DJ_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
-    const auto a_3d = a.dim() == 2 ? a.unsqueeze(0) : a;
-    const auto d_3d = d.dim() == 2 ? d.unsqueeze(0) : d;
-    const auto [num_batches, m, k] = get_shape_by_spec<"bmk">("bmk"_sp = a_3d, "bmm"_sp = d_3d);
-    DJ_HOST_ASSERT(a_3d.stride(-1) == 1, "batched_syrk requires a contiguous K dimension");
-    if (num_batches == 0 or gemm_early_return(m, m, k, d_3d, std::nullopt))
-        return;
+static void aclnn_batch_matmul(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+    AclTensor t_a(a), t_b(b), t_d(d);
+    uint64_t ws_size = 0;
+    aclOpExecutor* executor = nullptr;
+    DJ_ACL_CHECK(aclnnBatchMatMulGetWorkspaceSize(t_a, t_b, t_d, 0, &ws_size, &executor));
+
+    void* ws_ptr = nullptr;
+    torch::Tensor ws_tensor;
+    if (ws_size > 0) {
+        ws_tensor = torch::empty({static_cast<int64_t>(ws_size)}, torch::TensorOptions().dtype(torch::kUInt8).device(a.device()));
+        ws_ptr = ws_tensor.data_ptr();
+    }
+    DJ_ACL_CHECK(aclnnBatchMatMul(ws_ptr, ws_size, executor, get_current_npu_stream()));
+}
+
+#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+static bool try_aclnn_gemm_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+    // Resolve both optional entry points only when SYRK is called. Older CANN
+    // runtimes can load the extension and use the BatchMatMul fallback.
+    static const auto workspace_api = reinterpret_cast<decltype(&aclnnGemmSyrkGetWorkspaceSize)>(
+        ::dlsym(RTLD_DEFAULT, "aclnnGemmSyrkGetWorkspaceSize"));
+    static const auto run_api = reinterpret_cast<decltype(&aclnnGemmSyrk)>(
+        ::dlsym(RTLD_DEFAULT, "aclnnGemmSyrk"));
+    if (workspace_api == nullptr or run_api == nullptr)
+        return false;
 
     auto make_nd_tensor = [](const torch::Tensor& tensor) {
         const int64_t storage_size = tensor.storage().nbytes() / tensor.element_size();
@@ -283,8 +299,8 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
             ACL_FORMAT_ND, &storage_size, 1, tensor.storage().mutable_data()
         ));
     };
-    auto t_a = make_nd_tensor(a_3d);
-    auto t_d = make_nd_tensor(d_3d);
+    auto t_a = make_nd_tensor(a);
+    auto t_d = make_nd_tensor(d);
     AclScalar<float> zero(0.f);
 
     uint64_t ws_size = 0;
@@ -300,7 +316,7 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     const bool transpose = false;
     const auto alpha = nullptr;
     const char* const fill_mode = "full";
-    DJ_ACL_CHECK(get_workspace_size(aclnnGemmSyrkGetWorkspaceSize, t_a, t_d, alpha, zero, transpose, fill_mode));
+    DJ_ACL_CHECK(get_workspace_size(workspace_api, t_a, t_d, alpha, zero, transpose, fill_mode));
 
     void* ws_ptr = nullptr;
     torch::Tensor ws_tensor;
@@ -311,7 +327,30 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     // TODO: The current ACLNN epilogue reads D even with beta=0, so D must be explicitly zeroed
     // to avoid incorrect results from expressions such as 0 * NaN.
     d.zero_();
-    DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
+    DJ_ACL_CHECK(run_api(ws_ptr, ws_size, executor, get_current_npu_stream()));
+    return true;
+}
+#else
+static bool try_aclnn_gemm_syrk(const torch::Tensor&, const torch::Tensor&) {
+    return false;
+}
+#endif
+
+// D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
+static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+    DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
+    DJ_HOST_ASSERT(d.dim() == a.dim());
+    DJ_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
+    DJ_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
+    const auto a_3d = a.dim() == 2 ? a.unsqueeze(0) : a;
+    const auto d_3d = d.dim() == 2 ? d.unsqueeze(0) : d;
+    const auto [num_batches, m, k] = get_shape_by_spec<"bmk">("bmk"_sp = a_3d, "bmm"_sp = d_3d);
+    DJ_HOST_ASSERT(a_3d.stride(-1) == 1, "batched_syrk requires a contiguous K dimension");
+    if (num_batches == 0 or gemm_early_return(m, m, k, d_3d, std::nullopt))
+        return;
+
+    if (not try_aclnn_gemm_syrk(a_3d, d_3d))
+        aclnn_batch_matmul(a_3d, a_3d.transpose(-2, -1), d_3d);
 }
 
 static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
@@ -329,18 +368,7 @@ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const t
     if (num_batches == 0 or gemm_early_return(m, n, m, d_3d, std::nullopt))
         return;
 
-    AclTensor t_a(a_3d), t_b(b_3d), t_d(d_3d);
-    uint64_t ws_size = 0;
-    aclOpExecutor* executor = nullptr;
-    DJ_ACL_CHECK(aclnnBatchMatMulGetWorkspaceSize(t_a, t_b, t_d, 0, &ws_size, &executor));
-
-    void* ws_ptr = nullptr;
-    torch::Tensor ws_tensor;
-    if (ws_size > 0) {
-        ws_tensor = torch::empty({static_cast<int64_t>(ws_size)}, torch::TensorOptions().dtype(torch::kUInt8).device(a.device()));
-        ws_ptr = ws_tensor.data_ptr();
-    }
-    DJ_ACL_CHECK(aclnnBatchMatMul(ws_ptr, ws_size, executor, get_current_npu_stream()));
+    aclnn_batch_matmul(a_3d, b_3d, d_3d);
 }
 
 static void register_apis(pybind11::module_& m) {

@@ -347,8 +347,8 @@ def run_syrk_test(
             view = storage[..., 1:-1, 1:-1]
             a = (view if test.a_major == Major.K else view.mT).copy_(a)
         offset = int(test.strided)
-        d = torch.full((*a.shape[:-2], m + 2 * offset, m + 2 * offset), float('nan'), dtype=ref.dtype, device=a.device)
-        d = d[..., offset:offset + m, offset:offset + m]
+        storage = torch.full((*a.shape[:-2], m + 2 * offset, m + 2 * offset), float('nan'), dtype=ref.dtype, device=a.device)
+        d = storage[..., offset:offset + m, offset:offset + m]
         if m > 1 and d.numel():
             d[..., 0, 0] = float('inf')
             d[..., 0, 1] = float('-inf')
@@ -365,14 +365,23 @@ def run_syrk_test(
         torch.npu.synchronize()
         assert_equal(d, ref, f'SYRK: {num_batches=}, {m=}, {k=}, {layout=}, {batched=}, {strided=}', threshold=threshold)
         assert torch.equal(d, d.mT), 'SYRK output is not symmetric'
+        if strided:
+            assert storage[..., (0, -1), :].isnan().all() and storage[..., :, (0, -1)].isnan().all()
 
         prof = None
+        kernel = 'SYRK'
         if not skip_prof and test.profile and k:
-            prof = bench_msprof(lambda: deep_gemm.batched_syrk(a, d), kernel_names='GemmSyrk')
+            syrk_prof, matmul_prof = bench_msprof(lambda: deep_gemm.batched_syrk(a, d), kernel_names=['GemmSyrk', 'MatMul'])
+            if syrk_prof is not None:
+                prof, kernel = syrk_prof, 'GemmSyrk, excludes_zeroing'
+            elif matmul_prof is not None:
+                prof, kernel = matmul_prof, 'BatchMatMul'
+            else:
+                raise RuntimeError('Missing GemmSyrk and BatchMatMul profiling results')
 
         print_perf(
             m, m, k,
-            f'batch={num_batches}, layout={layout}, bf16, kernel=GemmSyrk, excludes_zeroing',
+            f'batch={num_batches}, layout={layout}, bf16, kernel={kernel}',
             2.0 * num_batches * m * m * k,
             count_bytes(a, d),
             prof
